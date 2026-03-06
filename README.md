@@ -30,6 +30,14 @@ LogFile=j2534_slcan.log
 - `LogLevel`: logging verbosity (0=off,1=error,2=warn,3=info,4=debug)
 - `LogFile`: path to log output file (absolute or relative to DLL directory)
 
+### Log levels
+
+- `0` (`OFF`) - no logging
+- `1` (`ERROR`) - only failing calls and error returns
+- `2` (`WARN`) - reserved for important abnormal conditions while continuing
+- `3` (`INFO`) - method entry/exit and major operations (default)
+- `4` (`DEBUG`) - verbose traces, including low-level returns and extra diagnostics
+
 ## Build
 
 ### MSVC (Build Tools)
