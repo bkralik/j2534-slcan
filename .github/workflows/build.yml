@@ -1,0 +1,29 @@
+name: Build J2534 SLCAN DLL
+
+on:
+  push:
+    branches:
+      - "*"
+  pull_request:
+    branches:
+      - "*"
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build x86 and x64 DLLs
+        shell: cmd
+        run: |
+          build.bat all
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: j2534-slcan-dlls
+          path: |
+            j2534_slcan_x86.dll
+            j2534_slcan_x64.dll
