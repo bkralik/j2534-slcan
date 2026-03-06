@@ -190,7 +190,7 @@ static void log_message(int level, const char *func, const char *fmt, ...)
     va_end(ap);
     msg[sizeof(msg) - 1] = '\0';
 
-    if (fopen_s(&fp, g_state.log_file, "a") != 0 || fp == NULL) {
+    if (fopen_s(&fp, g_state.log_file, "ab") != 0 || fp == NULL) {
         if (g_state.lock_ready) {
             LeaveCriticalSection(&g_state.lock);
         }
@@ -227,6 +227,125 @@ static void log_result(const char *func, long status, const char *context)
         log_message(level, func, "return=%ld, %s", status, context);
     } else {
         log_message(level, func, "return=%ld", status);
+    }
+}
+
+static void log_data_bytes(const char *func, const char *label, const unsigned char *bytes, unsigned long len)
+{
+    unsigned long offset;
+    const unsigned long chunk_size = 24UL;
+    char line[1536];
+
+    if (g_state.log_level < LOG_LEVEL_DEBUG) {
+        return;
+    }
+
+    if (bytes == NULL) {
+        log_message(LOG_LEVEL_DEBUG, func, "%s=<null>", label ? label : "data");
+        return;
+    }
+
+    for (offset = 0; offset < len; offset += chunk_size) {
+        unsigned long chunk;
+        size_t pos = 0;
+        unsigned long i;
+        char range_start[20];
+        char range_end[20];
+        chunk = (len - offset);
+        if (chunk > chunk_size) {
+            chunk = chunk_size;
+        }
+
+        snprintf(range_start, sizeof(range_start), "%lu", (unsigned long)offset);
+        if (chunk > 0UL) {
+            snprintf(range_end, sizeof(range_end), "%lu", (unsigned long)(offset + chunk - 1UL));
+        } else {
+            snprintf(range_end, sizeof(range_end), "%lu", (unsigned long)offset);
+        }
+
+        for (i = 0; i < chunk; ++i) {
+            if (pos + 3 >= sizeof(line)) {
+                break;
+            }
+            pos += (size_t)snprintf(line + pos, sizeof(line) - pos, "%02X ", (unsigned int)bytes[offset + i]);
+            if (pos >= sizeof(line)) {
+                break;
+            }
+        }
+        if (pos > 0 && line[pos - 1] == ' ') {
+            line[pos - 1] = '\0';
+        } else {
+            line[pos] = '\0';
+        }
+        log_message(LOG_LEVEL_DEBUG, func, "%s[%s..%s]=%s",
+                    label ? label : "data",
+                    range_start,
+                    range_end,
+                    line[0] == '\0' ? "<empty>" : line);
+    }
+
+    if (len == 0UL) {
+        log_message(LOG_LEVEL_DEBUG, func, "%s=<empty>", label ? label : "data");
+    }
+}
+
+static void log_passthru_msg(const char *func, const char *label, unsigned long idx, const PASSTHRU_MSG *msg)
+{
+    unsigned long size;
+
+    if (g_state.log_level < LOG_LEVEL_DEBUG) {
+        return;
+    }
+
+    if (msg == NULL) {
+        log_message(LOG_LEVEL_DEBUG, func, "%s[%lu]=<null>", label ? label : "msg", idx);
+        return;
+    }
+
+    log_message(LOG_LEVEL_DEBUG,
+                func,
+                "%s[%lu]: ProtocolID=%lu RxStatus=%lu TxFlags=%lu Timestamp=%lu DataSize=%lu ExtraDataIndex=%lu",
+                label ? label : "msg",
+                idx,
+                msg->ProtocolID,
+                msg->RxStatus,
+                msg->TxFlags,
+                msg->Timestamp,
+                msg->DataSize,
+                msg->ExtraDataIndex);
+
+    size = msg->DataSize;
+    if (size > sizeof(msg->Data)) {
+        size = (unsigned long)sizeof(msg->Data);
+    }
+    log_data_bytes(func, "Data", msg->Data, size);
+}
+
+static void log_sconfig_list(const char *func, const char *label, const SCONFIG_LIST *cfg)
+{
+    unsigned long i;
+
+    if (g_state.log_level < LOG_LEVEL_DEBUG) {
+        return;
+    }
+
+    if (cfg == NULL) {
+        log_message(LOG_LEVEL_DEBUG, func, "%s=<null>", label ? label : "cfg");
+        return;
+    }
+
+    log_message(LOG_LEVEL_DEBUG, func, "%s: NumOfParams=%lu", label ? label : "cfg", cfg->NumOfParams);
+    if (cfg->ConfigPtr == NULL) {
+        log_message(LOG_LEVEL_DEBUG, func, "%s.ConfigPtr=<null>", label ? label : "cfg");
+        return;
+    }
+
+    for (i = 0; i < cfg->NumOfParams; ++i) {
+        if (cfg->ConfigPtr[i].Parameter == DATA_RATE) {
+            log_message(LOG_LEVEL_DEBUG, func, "  [%lu] Parameter=DATA_RATE Value=%lu", i, cfg->ConfigPtr[i].Value);
+        } else {
+            log_message(LOG_LEVEL_DEBUG, func, "  [%lu] Parameter=0x%08lX Value=%lu", i, cfg->ConfigPtr[i].Parameter, cfg->ConfigPtr[i].Value);
+        }
     }
 }
 
@@ -920,6 +1039,9 @@ J2534_API PassThruConnect(
     g_state.protocol_id = ProtocolID;
     g_state.can_baud = use_baud;
     *pChannelID = 1UL;
+    if (g_state.log_level >= LOG_LEVEL_DEBUG) {
+        log_message(LOG_LEVEL_DEBUG, "PassThruConnect", "pChannelID set to %lu", *pChannelID);
+    }
 
     set_last_error("No error");
     log_result("PassThruConnect", STATUS_NOERROR, "channel opened");
@@ -976,6 +1098,9 @@ J2534_API PassThruReadMsgs(
         return rc;
     }
     want = *pNumMsgs;
+    if (g_state.log_level >= LOG_LEVEL_DEBUG) {
+        log_message(LOG_LEVEL_DEBUG, "PassThruReadMsgs", "requested=%lu", want);
+    }
     if (want == 0UL) {
         rc = ERR_INVALID_MSG;
         set_last_error("Requested message count is zero");
@@ -1001,12 +1126,14 @@ J2534_API PassThruReadMsgs(
             if (got > 0UL) {
                 *pNumMsgs = got;
                 rc = STATUS_NOERROR;
+                log_message(LOG_LEVEL_DEBUG, "PassThruReadMsgs", "received=%lu", got);
                 log_result("PassThruReadMsgs", rc, "partial read finished");
                 LeaveCriticalSection(&g_state.lock);
                 return rc;
             }
             *pNumMsgs = 0UL;
             rc = ERR_TIMEOUT;
+            log_message(LOG_LEVEL_DEBUG, "PassThruReadMsgs", "received=%lu", got);
             log_result("PassThruReadMsgs", rc, "timeout before any frame");
             LeaveCriticalSection(&g_state.lock);
             return rc;
@@ -1014,10 +1141,12 @@ J2534_API PassThruReadMsgs(
         if (st != STATUS_NOERROR) {
             *pNumMsgs = got;
             rc = st;
+            log_message(LOG_LEVEL_DEBUG, "PassThruReadMsgs", "receive failed after=%lu", got);
             log_result("PassThruReadMsgs", rc, "serial read/parsing failed");
             LeaveCriticalSection(&g_state.lock);
             return rc;
         }
+        log_passthru_msg("PassThruReadMsgs", "rx", got, &pMsg[got]);
         got++;
         if (Timeout == 0UL) {
             break;
@@ -1028,6 +1157,7 @@ J2534_API PassThruReadMsgs(
     rc = STATUS_NOERROR;
     set_last_error("No error");
     LeaveCriticalSection(&g_state.lock);
+    log_message(LOG_LEVEL_DEBUG, "PassThruReadMsgs", "received=%lu", got);
     log_result("PassThruReadMsgs", rc, "read complete");
     return rc;
 }
@@ -1054,6 +1184,9 @@ J2534_API PassThruWriteMsgs(
         return rc;
     }
     want = *pNumMsgs;
+    if (g_state.log_level >= LOG_LEVEL_DEBUG) {
+        log_message(LOG_LEVEL_DEBUG, "PassThruWriteMsgs", "requested=%lu", want);
+    }
     if (want == 0UL) {
         rc = ERR_INVALID_MSG;
         set_last_error("Requested message count is zero");
@@ -1080,15 +1213,19 @@ J2534_API PassThruWriteMsgs(
         if (st != STATUS_NOERROR) {
             *pNumMsgs = sent;
             rc = st;
+            log_message(LOG_LEVEL_DEBUG, "PassThruWriteMsgs", "encoded %lu frames before failure", sent);
             log_result("PassThruWriteMsgs", rc, "frame encode failed");
             LeaveCriticalSection(&g_state.lock);
             return rc;
         }
+        log_passthru_msg("PassThruWriteMsgs", "tx", sent, &pMsg[sent]);
+        log_message(LOG_LEVEL_DEBUG, "PassThruWriteMsgs", "frame[%lu]=%s", sent, frame);
 
         st = slcan_send_command(frame, left);
         if (st != STATUS_NOERROR) {
             *pNumMsgs = sent;
             rc = st;
+            log_message(LOG_LEVEL_DEBUG, "PassThruWriteMsgs", "frame send failed at index=%lu", sent);
             log_result("PassThruWriteMsgs", rc, "serial send failed");
             LeaveCriticalSection(&g_state.lock);
             return rc;
@@ -1104,6 +1241,7 @@ J2534_API PassThruWriteMsgs(
     rc = STATUS_NOERROR;
     set_last_error("No error");
     LeaveCriticalSection(&g_state.lock);
+    log_message(LOG_LEVEL_DEBUG, "PassThruWriteMsgs", "sent=%lu", sent);
     log_result("PassThruWriteMsgs", rc, "write complete");
     return rc;
 }
@@ -1118,11 +1256,15 @@ J2534_API PassThruStartPeriodicMsg(
 
     log_message(LOG_LEVEL_INFO, "PassThruStartPeriodicMsg", "called (ChannelID=%lu, pMsg=%p, pMsgID=%p, TimeInterval=%lu)",
                 ChannelID, (void*)pMsg, (void*)pMsgID, TimeInterval);
+    if (g_state.log_level >= LOG_LEVEL_DEBUG) {
+        log_message(LOG_LEVEL_DEBUG, "PassThruStartPeriodicMsg", "TimeInterval=%lu", TimeInterval);
+    }
 
     (void)ChannelID;
     (void)pMsg;
     (void)pMsgID;
     (void)TimeInterval;
+    log_passthru_msg("PassThruStartPeriodicMsg", "periodic", 0UL, pMsg);
     set_last_error("Periodic messages are not supported");
     log_result("PassThruStartPeriodicMsg", rc, "unsupported");
     return rc;
@@ -1153,6 +1295,10 @@ J2534_API PassThruStartMsgFilter(
 
     log_message(LOG_LEVEL_INFO, "PassThruStartMsgFilter", "called (ChannelID=%lu, FilterType=%lu, pMaskMsg=%p, pPatternMsg=%p, pFlowControlMsg=%p, pFilterID=%p)",
                 ChannelID, FilterType, (void*)pMaskMsg, (void*)pPatternMsg, (void*)pFlowControlMsg, (void*)pFilterID);
+    log_message(LOG_LEVEL_DEBUG, "PassThruStartMsgFilter", "FilterType=%lu", FilterType);
+    log_passthru_msg("PassThruStartMsgFilter", "mask", 0UL, pMaskMsg);
+    log_passthru_msg("PassThruStartMsgFilter", "pattern", 0UL, pPatternMsg);
+    log_passthru_msg("PassThruStartMsgFilter", "flow", 0UL, pFlowControlMsg);
 
     (void)pFlowControlMsg;
 
@@ -1185,6 +1331,9 @@ J2534_API PassThruStartMsgFilter(
     rc = STATUS_NOERROR;
     set_last_error("No error");
     LeaveCriticalSection(&g_state.lock);
+    if (g_state.log_level >= LOG_LEVEL_DEBUG) {
+        log_message(LOG_LEVEL_DEBUG, "PassThruStartMsgFilter", "assigned FilterID=%lu", *pFilterID);
+    }
     log_result("PassThruStartMsgFilter", rc, "filter created");
     return rc;
 }
@@ -1256,6 +1405,10 @@ J2534_API PassThruReadVersion(
     lstrcpynA(pFirmwareVersion, "SLCAN", 80);
     lstrcpynA(pDllVersion, "1.0.0", 80);
     lstrcpynA(pApiVersion, "04.04", 80);
+    if (g_state.log_level >= LOG_LEVEL_DEBUG) {
+        log_message(LOG_LEVEL_DEBUG, "PassThruReadVersion", "Firmware=%s, Dll=%s, Api=%s",
+                    pFirmwareVersion, pDllVersion, pApiVersion);
+    }
 
     rc = STATUS_NOERROR;
     set_last_error("No error");
@@ -1292,6 +1445,9 @@ J2534_API PassThruIoctl(
 
     log_message(LOG_LEVEL_INFO, "PassThruIoctl", "called (ChannelID=%lu, IoctlID=%lu, pInput=%p, pOutput=%p)",
                 ChannelID, IoctlID, pInput, pOutput);
+    if (g_state.log_level >= LOG_LEVEL_DEBUG) {
+        log_message(LOG_LEVEL_DEBUG, "PassThruIoctl", "ChannelID=%lu IoctlID=%lu", ChannelID, IoctlID);
+    }
 
     EnterCriticalSection(&g_state.lock);
 
@@ -1349,6 +1505,9 @@ J2534_API PassThruIoctl(
                 return rc;
             }
             *((unsigned long *)pOutput) = 12000UL;
+            if (g_state.log_level >= LOG_LEVEL_DEBUG) {
+                log_message(LOG_LEVEL_DEBUG, "PassThruIoctl", "READ_VBATT output=%lu", *((unsigned long *)pOutput));
+            }
             rc = STATUS_NOERROR;
             set_last_error("No error");
             LeaveCriticalSection(&g_state.lock);
@@ -1366,6 +1525,7 @@ J2534_API PassThruIoctl(
                 log_result("PassThruIoctl", rc, "GET_CONFIG args are NULL");
                 return rc;
             }
+            log_sconfig_list("PassThruIoctl", "GET_CONFIG input", cfg);
 
             for (i = 0; i < cfg->NumOfParams; ++i) {
                 if (cfg->ConfigPtr[i].Parameter == DATA_RATE) {
@@ -1397,6 +1557,7 @@ J2534_API PassThruIoctl(
                 log_result("PassThruIoctl", rc, "SET_CONFIG args are NULL");
                 return rc;
             }
+            log_sconfig_list("PassThruIoctl", "SET_CONFIG input", cfg);
 
             for (i = 0; i < cfg->NumOfParams; ++i) {
                 if (cfg->ConfigPtr[i].Parameter == DATA_RATE) {
