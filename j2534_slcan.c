@@ -1295,11 +1295,19 @@ J2534_API PassThruIoctl(
 
     EnterCriticalSection(&g_state.lock);
 
-    if (!is_channel_valid(ChannelID)) {
+    if (IoctlID != READ_VBATT && !is_channel_valid(ChannelID)) {
         rc = ERR_INVALID_CHANNEL_ID;
         LeaveCriticalSection(&g_state.lock);
         set_last_error("Invalid channel ID");
         log_result("PassThruIoctl", rc, "invalid channel id");
+        return rc;
+    }
+
+    if (IoctlID == READ_VBATT && !is_device_valid(1UL)) {
+        rc = ERR_DEVICE_NOT_CONNECTED;
+        LeaveCriticalSection(&g_state.lock);
+        set_last_error("Device not open");
+        log_result("PassThruIoctl", rc, "device not open");
         return rc;
     }
 
