@@ -34,3 +34,6 @@ ipch/
 .idea/
 Thumbs.db
 Desktop.ini
+
+# Logs and databases
+*.log
