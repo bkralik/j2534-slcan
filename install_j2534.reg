@@ -1,0 +1,15 @@
+Windows Registry Editor Version 5.00
+
+[HKEY_LOCAL_MACHINE\SOFTWARE\PassThruSupport.04.04\BK SLCAN Proxy (x64)]
+"Vendor"="BK"
+"Name"="BK SLCAN Proxy (x64)"
+"FunctionLibrary"="C:\\Program Files\\j2534-slcan\\j2534_slcan_x64.dll"
+"CAN"=dword:00000001
+"ISO15765"=dword:00000001
+
+[HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\PassThruSupport.04.04\BK SLCAN Proxy (x86)]
+"Vendor"="BK"
+"Name"="BK SLCAN Proxy (x86)"
+"FunctionLibrary"="C:\\Program Files (x86)\\j2534-slcan\\j2534_slcan_x86.dll"
+"CAN"=dword:00000001
+"ISO15765"=dword:00000001

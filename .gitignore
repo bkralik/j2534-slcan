@@ -1,0 +1,36 @@
+# Python virtual environment
+.venv/
+venv/
+ENV/
+env/
+
+# Python cache
+__pycache__/
+*.py[cod]
+*.pyc
+
+# Test/build/runtime caches
+.pytest_cache/
+build/
+.mypy_cache/
+*.dll
+*.exp
+*.lib
+*.obj
+*.ilk
+*.idb
+*.pdb
+*.iobj
+*.ipdb
+
+# Visual Studio generated folders
+Debug/
+Release/
+x64/
+ipch/
+
+# IDE/OS noise
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
