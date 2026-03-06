@@ -1388,6 +1388,7 @@ J2534_API PassThruIoctl(
         case SET_CONFIG:
         {
             unsigned long i;
+            int unsupported_seen = 0;
             SCONFIG_LIST *cfg = (SCONFIG_LIST *)pInput;
             if (cfg == NULL || cfg->ConfigPtr == NULL) {
                 rc = ERR_NULL_PARAMETER;
@@ -1401,15 +1402,16 @@ J2534_API PassThruIoctl(
                 if (cfg->ConfigPtr[i].Parameter == DATA_RATE) {
                     g_state.can_baud = cfg->ConfigPtr[i].Value;
                 } else {
-                    rc = ERR_NOT_SUPPORTED;
-                    LeaveCriticalSection(&g_state.lock);
-                    set_last_error("Unsupported config parameter");
-                    log_result("PassThruIoctl", rc, "SET_CONFIG unsupported parameter");
-                    return rc;
+                    unsupported_seen = 1;
                 }
             }
+
+            if (unsupported_seen) {
+                log_message(LOG_LEVEL_WARN, "PassThruIoctl", "SET_CONFIG ignored unsupported parameters");
+            }
+
             rc = STATUS_NOERROR;
-            set_last_error("No error");
+            set_last_error(unsupported_seen ? "Some config parameters ignored" : "No error");
             LeaveCriticalSection(&g_state.lock);
             log_result("PassThruIoctl", rc, "SET_CONFIG done");
             return rc;
