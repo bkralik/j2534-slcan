@@ -20,11 +20,15 @@ The DLL reads `j2534_slcan.ini` from the same directory as the DLL:
 ComPort=COM3
 SerialBaud=115200
 CanBaud=500000
+LogLevel=3
+LogFile=j2534_slcan.log
 ```
 
 - `ComPort`: COM device (for example `COM3`, `COM12`, or full path `\\.\COM12`)
 - `SerialBaud`: serial/UART speed to the adapter
 - `CanBaud`: default CAN speed used if `PassThruConnect` is called with `BaudRate=0`
+- `LogLevel`: logging verbosity (0=off,1=error,2=warn,3=info,4=debug)
+- `LogFile`: path to log output file (absolute or relative to DLL directory)
 
 ## Build
 

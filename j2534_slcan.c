@@ -33,6 +33,13 @@ typedef struct {
 #define J2534_CAN 0x00000005UL
 #define J2534_ISO15765 0x00000006UL
 
+/* Logging */
+#define LOG_LEVEL_OFF 0
+#define LOG_LEVEL_ERROR 1
+#define LOG_LEVEL_WARN 2
+#define LOG_LEVEL_INFO 3
+#define LOG_LEVEL_DEBUG 4
+
 /* Return codes */
 #define STATUS_NOERROR 0x00UL
 #define ERR_NOT_SUPPORTED 0x01UL
@@ -80,6 +87,8 @@ typedef struct {
     DWORD serial_baud;
     char com_path[64];
     char last_error[80];
+    int log_level;
+    char log_file[MAX_PATH];
 } proxy_state_t;
 
 static proxy_state_t g_state = {0};
@@ -97,6 +106,128 @@ static void set_last_error(const char *msg)
 {
     snprintf(g_state.last_error, sizeof(g_state.last_error), "%s", msg);
     g_state.last_error[sizeof(g_state.last_error) - 1] = '\0';
+}
+
+static void load_log_settings(const char *module_dir, const char *ini_path);
+
+static const char *log_level_name(int level)
+{
+    switch (level) {
+        case LOG_LEVEL_ERROR: return "ERROR";
+        case LOG_LEVEL_WARN: return "WARN";
+        case LOG_LEVEL_INFO: return "INFO";
+        case LOG_LEVEL_DEBUG: return "DEBUG";
+        default: return "OFF";
+    }
+}
+
+static int is_absolute_path(const char *path)
+{
+    if (path == NULL || path[0] == '\0') {
+        return 0;
+    }
+
+    if (path[0] == '\\' || path[0] == '/') {
+        return 1;
+    }
+    if ((path[0] >= 'A' && path[0] <= 'Z') || (path[0] >= 'a' && path[0] <= 'z')) {
+        return (path[1] == ':') && (path[2] == '\\' || path[2] == '/');
+    }
+    return 0;
+}
+
+static void resolve_log_file_path(const char *module_dir, const char *raw_path, char *out, size_t out_size)
+{
+    if (out == NULL || out_size < 2) {
+        return;
+    }
+
+    if (raw_path == NULL || raw_path[0] == '\0') {
+        if (module_dir != NULL && module_dir[0] != '\0') {
+            snprintf(out, out_size, "%s\\j2534_slcan.log", module_dir);
+        } else {
+            snprintf(out, out_size, "j2534_slcan.log");
+        }
+        out[out_size - 1] = '\0';
+        return;
+    }
+
+    if (is_absolute_path(raw_path)) {
+        snprintf(out, out_size, "%s", raw_path);
+        out[out_size - 1] = '\0';
+        return;
+    }
+
+    if (module_dir != NULL && module_dir[0] != '\0' && module_dir[0] != '\\') {
+        snprintf(out, out_size, "%s\\%s", module_dir, raw_path);
+    } else {
+        snprintf(out, out_size, "%s", raw_path);
+    }
+    out[out_size - 1] = '\0';
+}
+
+static void log_message(int level, const char *func, const char *fmt, ...)
+{
+    SYSTEMTIME st;
+    FILE *fp = NULL;
+    char msg[1024];
+    char line[1200];
+    va_list ap;
+
+    if (level <= LOG_LEVEL_OFF || g_state.log_level < level) {
+        return;
+    }
+    if (!g_state.log_file[0]) {
+        return;
+    }
+
+    if (g_state.lock_ready) {
+        EnterCriticalSection(&g_state.lock);
+    }
+
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+    msg[sizeof(msg) - 1] = '\0';
+
+    if (fopen_s(&fp, g_state.log_file, "a") != 0 || fp == NULL) {
+        if (g_state.lock_ready) {
+            LeaveCriticalSection(&g_state.lock);
+        }
+        return;
+    }
+
+    GetLocalTime(&st);
+    snprintf(line, sizeof(line),
+             "[%04d-%02d-%02d %02d:%02d:%02d.%03d][%s][%s] %s\r\n",
+             st.wYear,
+             st.wMonth,
+             st.wDay,
+             st.wHour,
+             st.wMinute,
+             st.wSecond,
+             st.wMilliseconds,
+             log_level_name(level),
+             func ? func : "unknown",
+             msg);
+    line[sizeof(line) - 1] = '\0';
+
+    fputs(line, fp);
+    fclose(fp);
+
+    if (g_state.lock_ready) {
+        LeaveCriticalSection(&g_state.lock);
+    }
+}
+
+static void log_result(const char *func, long status, const char *context)
+{
+    int level = (status == STATUS_NOERROR) ? LOG_LEVEL_DEBUG : LOG_LEVEL_ERROR;
+    if (context != NULL) {
+        log_message(level, func, "return=%ld, %s", status, context);
+    } else {
+        log_message(level, func, "return=%ld", status);
+    }
 }
 
 static uint64_t now_ms(void)
@@ -169,16 +300,20 @@ static void load_config(void)
 {
     char module_dir[MAX_PATH];
     char ini_path[MAX_PATH];
+    char log_module_dir[MAX_PATH];
     char raw_port[64];
     UINT serial_baud;
     UINT can_baud;
 
     if (get_module_directory(module_dir, sizeof(module_dir))) {
         snprintf(ini_path, sizeof(ini_path), "%s\\j2534_slcan.ini", module_dir);
+        snprintf(log_module_dir, sizeof(log_module_dir), "%s", module_dir);
     } else {
         snprintf(ini_path, sizeof(ini_path), "j2534_slcan.ini");
+        log_module_dir[0] = '\0';
     }
     ini_path[sizeof(ini_path) - 1] = '\0';
+    log_module_dir[sizeof(log_module_dir) - 1] = '\0';
 
     GetPrivateProfileStringA("slcan", "ComPort", "COM3", raw_port, (DWORD)sizeof(raw_port), ini_path);
     serial_baud = GetPrivateProfileIntA("slcan", "SerialBaud", 115200U, ini_path);
@@ -194,6 +329,8 @@ static void load_config(void)
     normalize_com_path(raw_port, g_state.com_path, sizeof(g_state.com_path));
     g_state.serial_baud = (DWORD)serial_baud;
     g_state.can_baud = (unsigned long)can_baud;
+
+    load_log_settings(log_module_dir, ini_path);
 }
 
 static long serial_open(void)
@@ -414,6 +551,32 @@ static int slcan_baud_cmd(unsigned long baud, char out[3])
     return 1;
 }
 
+static void load_log_settings(const char *module_dir, const char *ini_path)
+{
+    char raw_log_file[MAX_PATH];
+    UINT log_level;
+
+    if (ini_path == NULL) {
+        g_state.log_level = LOG_LEVEL_OFF;
+        g_state.log_file[0] = '\0';
+        return;
+    }
+
+    log_level = GetPrivateProfileIntA("slcan", "LogLevel", LOG_LEVEL_OFF, ini_path);
+    if (log_level > LOG_LEVEL_DEBUG) {
+        log_level = LOG_LEVEL_DEBUG;
+    }
+
+    g_state.log_level = (int)log_level;
+    if (log_level == LOG_LEVEL_OFF) {
+        g_state.log_file[0] = '\0';
+        return;
+    }
+
+    GetPrivateProfileStringA("slcan", "LogFile", "", raw_log_file, (DWORD)sizeof(raw_log_file), ini_path);
+    resolve_log_file_path(module_dir, raw_log_file, g_state.log_file, sizeof(g_state.log_file));
+}
+
 static int hex_nibble(char c)
 {
     if (c >= '0' && c <= '9') return c - '0';
@@ -609,25 +772,35 @@ static int is_channel_valid(unsigned long channel_id)
 J2534_API PassThruOpen(void *pName, unsigned long *pDeviceID)
 {
     long st;
+    long rc;
     (void)pName;
 
+    log_message(LOG_LEVEL_INFO, "PassThruOpen", "called (pName=%p, pDeviceID=%p)", pName, (void*)pDeviceID);
+
     if (pDeviceID == NULL) {
-        return ERR_NULL_PARAMETER;
+        rc = ERR_NULL_PARAMETER;
+        set_last_error("pDeviceID is NULL");
+        log_result("PassThruOpen", rc, "pDeviceID is NULL");
+        return rc;
     }
 
     EnterCriticalSection(&g_state.lock);
 
     if (g_state.device_open) {
-        LeaveCriticalSection(&g_state.lock);
+        rc = ERR_DEVICE_IN_USE;
         set_last_error("Device already open");
-        return ERR_DEVICE_IN_USE;
+        log_result("PassThruOpen", rc, "already open");
+        LeaveCriticalSection(&g_state.lock);
+        return rc;
     }
 
     load_config();
     st = serial_open();
     if (st != STATUS_NOERROR) {
+        rc = st;
+        log_result("PassThruOpen", rc, "serial_open failed");
         LeaveCriticalSection(&g_state.lock);
-        return st;
+        return rc;
     }
 
     g_state.device_open = 1;
@@ -637,18 +810,26 @@ J2534_API PassThruOpen(void *pName, unsigned long *pDeviceID)
     *pDeviceID = 1UL;
 
     set_last_error("No error");
+    rc = STATUS_NOERROR;
     LeaveCriticalSection(&g_state.lock);
-    return STATUS_NOERROR;
+    log_result("PassThruOpen", rc, "device opened");
+    return rc;
 }
 
 J2534_API PassThruClose(unsigned long DeviceID)
 {
+    long rc;
+
+    log_message(LOG_LEVEL_INFO, "PassThruClose", "called (DeviceID=%lu)", DeviceID);
+
     EnterCriticalSection(&g_state.lock);
 
     if (!is_device_valid(DeviceID)) {
-        LeaveCriticalSection(&g_state.lock);
+        rc = ERR_DEVICE_NOT_CONNECTED;
         set_last_error("Invalid device ID");
-        return ERR_DEVICE_NOT_CONNECTED;
+        LeaveCriticalSection(&g_state.lock);
+        log_result("PassThruClose", rc, "invalid device id");
+        return rc;
     }
 
     if (g_state.channel_id != 0UL) {
@@ -661,8 +842,10 @@ J2534_API PassThruClose(unsigned long DeviceID)
     g_state.protocol_id = 0;
 
     set_last_error("No error");
+    rc = STATUS_NOERROR;
     LeaveCriticalSection(&g_state.lock);
-    return STATUS_NOERROR;
+    log_result("PassThruClose", rc, "device closed");
+    return rc;
 }
 
 J2534_API PassThruConnect(
@@ -678,46 +861,57 @@ J2534_API PassThruConnect(
 
     (void)Flags;
 
+    log_message(LOG_LEVEL_INFO, "PassThruConnect", "called (DeviceID=%lu, ProtocolID=%lu, Flags=%lu, BaudRate=%lu, pChannelID=%p)",
+                DeviceID, ProtocolID, Flags, BaudRate, (void*)pChannelID);
+
     if (pChannelID == NULL) {
+        set_last_error("pChannelID is NULL");
+        log_result("PassThruConnect", ERR_NULL_PARAMETER, "pChannelID is NULL");
         return ERR_NULL_PARAMETER;
     }
 
     EnterCriticalSection(&g_state.lock);
 
     if (!is_device_valid(DeviceID)) {
-        LeaveCriticalSection(&g_state.lock);
         set_last_error("Device not open");
+        LeaveCriticalSection(&g_state.lock);
+        log_result("PassThruConnect", ERR_DEVICE_NOT_CONNECTED, "invalid device id");
         return ERR_DEVICE_NOT_CONNECTED;
     }
 
     if (g_state.channel_id != 0UL) {
-        LeaveCriticalSection(&g_state.lock);
         set_last_error("Only one channel is supported");
+        LeaveCriticalSection(&g_state.lock);
+        log_result("PassThruConnect", ERR_EXCEEDED_LIMIT, "channel already open");
         return ERR_EXCEEDED_LIMIT;
     }
 
     if (ProtocolID != J2534_CAN && ProtocolID != J2534_ISO15765) {
-        LeaveCriticalSection(&g_state.lock);
         set_last_error("Only CAN/ISO15765 protocol IDs are supported");
+        LeaveCriticalSection(&g_state.lock);
+        log_result("PassThruConnect", ERR_INVALID_PROTOCOL_ID, "invalid protocol");
         return ERR_INVALID_PROTOCOL_ID;
     }
 
     use_baud = (BaudRate == 0UL) ? g_state.can_baud : BaudRate;
     if (!slcan_baud_cmd(use_baud, baud_cmd)) {
-        LeaveCriticalSection(&g_state.lock);
         set_last_error("Unsupported CAN bitrate for SLCAN (use one of 10k..1M standard rates)");
+        LeaveCriticalSection(&g_state.lock);
+        log_result("PassThruConnect", ERR_NOT_SUPPORTED, "unsupported CAN bitrate");
         return ERR_NOT_SUPPORTED;
     }
 
     (void)slcan_send_command("C", 300);
     st = slcan_send_command(baud_cmd, 800);
     if (st != STATUS_NOERROR) {
+        log_result("PassThruConnect", st, "failed to set baud");
         LeaveCriticalSection(&g_state.lock);
         return st;
     }
 
     st = slcan_send_command("O", 800);
     if (st != STATUS_NOERROR) {
+        log_result("PassThruConnect", st, "failed to open CAN channel");
         LeaveCriticalSection(&g_state.lock);
         return st;
     }
@@ -728,27 +922,36 @@ J2534_API PassThruConnect(
     *pChannelID = 1UL;
 
     set_last_error("No error");
+    log_result("PassThruConnect", STATUS_NOERROR, "channel opened");
     LeaveCriticalSection(&g_state.lock);
     return STATUS_NOERROR;
 }
 
 J2534_API PassThruDisconnect(unsigned long ChannelID)
 {
+    long rc;
+
+    log_message(LOG_LEVEL_INFO, "PassThruDisconnect", "called (ChannelID=%lu)", ChannelID);
+
     EnterCriticalSection(&g_state.lock);
 
     if (!is_channel_valid(ChannelID)) {
-        LeaveCriticalSection(&g_state.lock);
+        rc = ERR_INVALID_CHANNEL_ID;
         set_last_error("Invalid channel ID");
-        return ERR_INVALID_CHANNEL_ID;
+        LeaveCriticalSection(&g_state.lock);
+        log_result("PassThruDisconnect", rc, "invalid channel id");
+        return rc;
     }
 
     (void)slcan_send_command("C", 500);
     g_state.channel_id = 0UL;
     g_state.protocol_id = 0UL;
 
+    rc = STATUS_NOERROR;
     set_last_error("No error");
     LeaveCriticalSection(&g_state.lock);
-    return STATUS_NOERROR;
+    log_result("PassThruDisconnect", rc, "channel closed");
+    return rc;
 }
 
 J2534_API PassThruReadMsgs(
@@ -761,21 +964,33 @@ J2534_API PassThruReadMsgs(
     unsigned long want;
     unsigned long got = 0;
     long st = STATUS_NOERROR;
+    long rc;
+
+    log_message(LOG_LEVEL_INFO, "PassThruReadMsgs", "called (ChannelID=%lu, pMsg=%p, pNumMsgs=%p, Timeout=%lu)",
+                ChannelID, (void*)pMsg, (void*)pNumMsgs, Timeout);
 
     if (pMsg == NULL || pNumMsgs == NULL) {
-        return ERR_NULL_PARAMETER;
+        rc = ERR_NULL_PARAMETER;
+        set_last_error("pMsg or pNumMsgs is NULL");
+        log_result("PassThruReadMsgs", rc, "pMsg or pNumMsgs is NULL");
+        return rc;
     }
     want = *pNumMsgs;
     if (want == 0UL) {
-        return ERR_INVALID_MSG;
+        rc = ERR_INVALID_MSG;
+        set_last_error("Requested message count is zero");
+        log_result("PassThruReadMsgs", rc, "requested zero messages");
+        return rc;
     }
 
     EnterCriticalSection(&g_state.lock);
 
     if (!is_channel_valid(ChannelID)) {
+        rc = ERR_INVALID_CHANNEL_ID;
         LeaveCriticalSection(&g_state.lock);
         set_last_error("Invalid channel ID");
-        return ERR_INVALID_CHANNEL_ID;
+        log_result("PassThruReadMsgs", rc, "invalid channel id");
+        return rc;
     }
 
     start = now_ms();
@@ -785,17 +1000,23 @@ J2534_API PassThruReadMsgs(
         if (st == ERR_TIMEOUT) {
             if (got > 0UL) {
                 *pNumMsgs = got;
+                rc = STATUS_NOERROR;
+                log_result("PassThruReadMsgs", rc, "partial read finished");
                 LeaveCriticalSection(&g_state.lock);
-                return STATUS_NOERROR;
+                return rc;
             }
             *pNumMsgs = 0UL;
+            rc = ERR_TIMEOUT;
+            log_result("PassThruReadMsgs", rc, "timeout before any frame");
             LeaveCriticalSection(&g_state.lock);
-            return ERR_TIMEOUT;
+            return rc;
         }
         if (st != STATUS_NOERROR) {
             *pNumMsgs = got;
+            rc = st;
+            log_result("PassThruReadMsgs", rc, "serial read/parsing failed");
             LeaveCriticalSection(&g_state.lock);
-            return st;
+            return rc;
         }
         got++;
         if (Timeout == 0UL) {
@@ -804,9 +1025,11 @@ J2534_API PassThruReadMsgs(
     }
 
     *pNumMsgs = got;
+    rc = STATUS_NOERROR;
     set_last_error("No error");
     LeaveCriticalSection(&g_state.lock);
-    return STATUS_NOERROR;
+    log_result("PassThruReadMsgs", rc, "read complete");
+    return rc;
 }
 
 J2534_API PassThruWriteMsgs(
@@ -819,21 +1042,33 @@ J2534_API PassThruWriteMsgs(
     unsigned long want;
     unsigned long sent = 0;
     long st = STATUS_NOERROR;
+    long rc;
+
+    log_message(LOG_LEVEL_INFO, "PassThruWriteMsgs", "called (ChannelID=%lu, pMsg=%p, pNumMsgs=%p, Timeout=%lu)",
+                ChannelID, (void*)pMsg, (void*)pNumMsgs, Timeout);
 
     if (pMsg == NULL || pNumMsgs == NULL) {
-        return ERR_NULL_PARAMETER;
+        rc = ERR_NULL_PARAMETER;
+        set_last_error("pMsg or pNumMsgs is NULL");
+        log_result("PassThruWriteMsgs", rc, "pMsg or pNumMsgs is NULL");
+        return rc;
     }
     want = *pNumMsgs;
     if (want == 0UL) {
-        return ERR_INVALID_MSG;
+        rc = ERR_INVALID_MSG;
+        set_last_error("Requested message count is zero");
+        log_result("PassThruWriteMsgs", rc, "requested zero messages");
+        return rc;
     }
 
     EnterCriticalSection(&g_state.lock);
 
     if (!is_channel_valid(ChannelID)) {
+        rc = ERR_INVALID_CHANNEL_ID;
         LeaveCriticalSection(&g_state.lock);
         set_last_error("Invalid channel ID");
-        return ERR_INVALID_CHANNEL_ID;
+        log_result("PassThruWriteMsgs", rc, "invalid channel id");
+        return rc;
     }
 
     start = now_ms();
@@ -844,15 +1079,19 @@ J2534_API PassThruWriteMsgs(
         st = encode_slcan_tx(&pMsg[sent], frame, sizeof(frame));
         if (st != STATUS_NOERROR) {
             *pNumMsgs = sent;
+            rc = st;
+            log_result("PassThruWriteMsgs", rc, "frame encode failed");
             LeaveCriticalSection(&g_state.lock);
-            return st;
+            return rc;
         }
 
         st = slcan_send_command(frame, left);
         if (st != STATUS_NOERROR) {
             *pNumMsgs = sent;
+            rc = st;
+            log_result("PassThruWriteMsgs", rc, "serial send failed");
             LeaveCriticalSection(&g_state.lock);
-            return st;
+            return rc;
         }
 
         sent++;
@@ -862,9 +1101,11 @@ J2534_API PassThruWriteMsgs(
     }
 
     *pNumMsgs = sent;
+    rc = STATUS_NOERROR;
     set_last_error("No error");
     LeaveCriticalSection(&g_state.lock);
-    return STATUS_NOERROR;
+    log_result("PassThruWriteMsgs", rc, "write complete");
+    return rc;
 }
 
 J2534_API PassThruStartPeriodicMsg(
@@ -873,20 +1114,31 @@ J2534_API PassThruStartPeriodicMsg(
     unsigned long *pMsgID,
     unsigned long TimeInterval)
 {
+    long rc = ERR_NOT_SUPPORTED;
+
+    log_message(LOG_LEVEL_INFO, "PassThruStartPeriodicMsg", "called (ChannelID=%lu, pMsg=%p, pMsgID=%p, TimeInterval=%lu)",
+                ChannelID, (void*)pMsg, (void*)pMsgID, TimeInterval);
+
     (void)ChannelID;
     (void)pMsg;
     (void)pMsgID;
     (void)TimeInterval;
     set_last_error("Periodic messages are not supported");
-    return ERR_NOT_SUPPORTED;
+    log_result("PassThruStartPeriodicMsg", rc, "unsupported");
+    return rc;
 }
 
 J2534_API PassThruStopPeriodicMsg(unsigned long ChannelID, unsigned long MsgID)
 {
+    long rc = ERR_NOT_SUPPORTED;
+
+    log_message(LOG_LEVEL_INFO, "PassThruStopPeriodicMsg", "called (ChannelID=%lu, MsgID=%lu)", ChannelID, MsgID);
+
     (void)ChannelID;
     (void)MsgID;
     set_last_error("Periodic messages are not supported");
-    return ERR_NOT_SUPPORTED;
+    log_result("PassThruStopPeriodicMsg", rc, "unsupported");
+    return rc;
 }
 
 J2534_API PassThruStartMsgFilter(
@@ -897,54 +1149,81 @@ J2534_API PassThruStartMsgFilter(
     PASSTHRU_MSG *pFlowControlMsg,
     unsigned long *pFilterID)
 {
+    long rc;
+
+    log_message(LOG_LEVEL_INFO, "PassThruStartMsgFilter", "called (ChannelID=%lu, FilterType=%lu, pMaskMsg=%p, pPatternMsg=%p, pFlowControlMsg=%p, pFilterID=%p)",
+                ChannelID, FilterType, (void*)pMaskMsg, (void*)pPatternMsg, (void*)pFlowControlMsg, (void*)pFilterID);
+
     (void)pFlowControlMsg;
 
     if (pFilterID == NULL || pMaskMsg == NULL || pPatternMsg == NULL) {
-        return ERR_NULL_PARAMETER;
+        rc = ERR_NULL_PARAMETER;
+        set_last_error("pFilterID, pMaskMsg or pPatternMsg is NULL");
+        log_result("PassThruStartMsgFilter", rc, "invalid arguments");
+        return rc;
     }
 
     EnterCriticalSection(&g_state.lock);
 
     if (!is_channel_valid(ChannelID)) {
+        rc = ERR_INVALID_CHANNEL_ID;
         LeaveCriticalSection(&g_state.lock);
         set_last_error("Invalid channel ID");
-        return ERR_INVALID_CHANNEL_ID;
+        log_result("PassThruStartMsgFilter", rc, "invalid channel id");
+        return rc;
     }
 
     if (FilterType != PASS_FILTER && FilterType != BLOCK_FILTER && FilterType != FLOW_CONTROL_FILTER) {
+        rc = ERR_NOT_SUPPORTED;
         LeaveCriticalSection(&g_state.lock);
         set_last_error("Unsupported filter type");
-        return ERR_NOT_SUPPORTED;
+        log_result("PassThruStartMsgFilter", rc, "unsupported filter type");
+        return rc;
     }
 
     *pFilterID = g_state.next_filter_id++;
+    rc = STATUS_NOERROR;
     set_last_error("No error");
     LeaveCriticalSection(&g_state.lock);
-    return STATUS_NOERROR;
+    log_result("PassThruStartMsgFilter", rc, "filter created");
+    return rc;
 }
 
 J2534_API PassThruStopMsgFilter(unsigned long ChannelID, unsigned long FilterID)
 {
+    long rc;
+
+    log_message(LOG_LEVEL_INFO, "PassThruStopMsgFilter", "called (ChannelID=%lu, FilterID=%lu)", ChannelID, FilterID);
+
     (void)FilterID;
 
     EnterCriticalSection(&g_state.lock);
     if (!is_channel_valid(ChannelID)) {
+        rc = ERR_INVALID_CHANNEL_ID;
         LeaveCriticalSection(&g_state.lock);
         set_last_error("Invalid channel ID");
-        return ERR_INVALID_CHANNEL_ID;
+        log_result("PassThruStopMsgFilter", rc, "invalid channel id");
+        return rc;
     }
+    rc = STATUS_NOERROR;
     set_last_error("No error");
     LeaveCriticalSection(&g_state.lock);
-    return STATUS_NOERROR;
+    log_result("PassThruStopMsgFilter", rc, "filter stopped");
+    return rc;
 }
 
 J2534_API PassThruSetProgrammingVoltage(unsigned long DeviceID, unsigned long PinNumber, unsigned long Voltage)
 {
+    long rc = ERR_NOT_SUPPORTED;
+
+    log_message(LOG_LEVEL_INFO, "PassThruSetProgrammingVoltage", "called (DeviceID=%lu, PinNumber=%lu, Voltage=%lu)", DeviceID, PinNumber, Voltage);
+
     (void)DeviceID;
     (void)PinNumber;
     (void)Voltage;
     set_last_error("Programming voltage control is not supported");
-    return ERR_NOT_SUPPORTED;
+    log_result("PassThruSetProgrammingVoltage", rc, "unsupported");
+    return rc;
 }
 
 J2534_API PassThruReadVersion(
@@ -953,33 +1232,54 @@ J2534_API PassThruReadVersion(
     char *pDllVersion,
     char *pApiVersion)
 {
+    long rc;
+
+    log_message(LOG_LEVEL_INFO, "PassThruReadVersion", "called (DeviceID=%lu, pFirmwareVersion=%p, pDllVersion=%p, pApiVersion=%p)",
+                DeviceID, (void*)pFirmwareVersion, (void*)pDllVersion, (void*)pApiVersion);
+
     if (pFirmwareVersion == NULL || pDllVersion == NULL || pApiVersion == NULL) {
-        return ERR_NULL_PARAMETER;
+        rc = ERR_NULL_PARAMETER;
+        set_last_error("Version pointer is NULL");
+        log_result("PassThruReadVersion", rc, "version pointer is NULL");
+        return rc;
     }
 
     EnterCriticalSection(&g_state.lock);
     if (!is_device_valid(DeviceID)) {
+        rc = ERR_DEVICE_NOT_CONNECTED;
         LeaveCriticalSection(&g_state.lock);
         set_last_error("Device not open");
-        return ERR_DEVICE_NOT_CONNECTED;
+        log_result("PassThruReadVersion", rc, "invalid device id");
+        return rc;
     }
 
     lstrcpynA(pFirmwareVersion, "SLCAN", 80);
     lstrcpynA(pDllVersion, "1.0.0", 80);
     lstrcpynA(pApiVersion, "04.04", 80);
 
+    rc = STATUS_NOERROR;
     set_last_error("No error");
     LeaveCriticalSection(&g_state.lock);
-    return STATUS_NOERROR;
+    log_result("PassThruReadVersion", rc, "version read");
+    return rc;
 }
 
 J2534_API PassThruGetLastError(char *pErrorDescription)
 {
+    long rc;
+
+    log_message(LOG_LEVEL_DEBUG, "PassThruGetLastError", "called (pErrorDescription=%p)", (void*)pErrorDescription);
+
     if (pErrorDescription == NULL) {
-        return ERR_NULL_PARAMETER;
+        rc = ERR_NULL_PARAMETER;
+        set_last_error("pErrorDescription is NULL");
+        log_result("PassThruGetLastError", rc, "pErrorDescription is NULL");
+        return rc;
     }
     lstrcpynA(pErrorDescription, g_state.last_error, 80);
-    return STATUS_NOERROR;
+    rc = STATUS_NOERROR;
+    log_result("PassThruGetLastError", rc, g_state.last_error);
+    return rc;
 }
 
 J2534_API PassThruIoctl(
@@ -988,66 +1288,93 @@ J2534_API PassThruIoctl(
     void *pInput,
     void *pOutput)
 {
+    long rc = ERR_INVALID_IOCTL_ID;
+
+    log_message(LOG_LEVEL_INFO, "PassThruIoctl", "called (ChannelID=%lu, IoctlID=%lu, pInput=%p, pOutput=%p)",
+                ChannelID, IoctlID, pInput, pOutput);
+
     EnterCriticalSection(&g_state.lock);
 
     if (!is_channel_valid(ChannelID)) {
+        rc = ERR_INVALID_CHANNEL_ID;
         LeaveCriticalSection(&g_state.lock);
         set_last_error("Invalid channel ID");
-        return ERR_INVALID_CHANNEL_ID;
+        log_result("PassThruIoctl", rc, "invalid channel id");
+        return rc;
     }
 
     switch (IoctlID) {
         case CLEAR_RX_BUFFER:
             if (!PurgeComm(g_state.serial, PURGE_RXABORT | PURGE_RXCLEAR)) {
+                rc = ERR_FAILED;
                 LeaveCriticalSection(&g_state.lock);
                 set_last_error("Failed to clear RX buffer");
-                return ERR_FAILED;
+                log_result("PassThruIoctl", rc, "CLEAR_RX_BUFFER failed");
+                return rc;
             }
+            rc = STATUS_NOERROR;
             set_last_error("No error");
             LeaveCriticalSection(&g_state.lock);
-            return STATUS_NOERROR;
+            log_result("PassThruIoctl", rc, "CLEAR_RX_BUFFER done");
+            return rc;
 
         case CLEAR_TX_BUFFER:
             if (!PurgeComm(g_state.serial, PURGE_TXABORT | PURGE_TXCLEAR)) {
+                rc = ERR_FAILED;
                 LeaveCriticalSection(&g_state.lock);
                 set_last_error("Failed to clear TX buffer");
-                return ERR_FAILED;
+                log_result("PassThruIoctl", rc, "CLEAR_TX_BUFFER failed");
+                return rc;
             }
+            rc = STATUS_NOERROR;
             set_last_error("No error");
             LeaveCriticalSection(&g_state.lock);
-            return STATUS_NOERROR;
+            log_result("PassThruIoctl", rc, "CLEAR_TX_BUFFER done");
+            return rc;
 
         case READ_VBATT:
             if (pOutput == NULL) {
+                rc = ERR_NULL_PARAMETER;
                 LeaveCriticalSection(&g_state.lock);
-                return ERR_NULL_PARAMETER;
+                set_last_error("READ_VBATT output is NULL");
+                log_result("PassThruIoctl", rc, "READ_VBATT output NULL");
+                return rc;
             }
             *((unsigned long *)pOutput) = 12000UL;
+            rc = STATUS_NOERROR;
             set_last_error("No error");
             LeaveCriticalSection(&g_state.lock);
-            return STATUS_NOERROR;
+            log_result("PassThruIoctl", rc, "READ_VBATT=12000");
+            return rc;
 
         case GET_CONFIG:
         {
             unsigned long i;
             SCONFIG_LIST *cfg = (SCONFIG_LIST *)pInput;
             if (cfg == NULL || cfg->ConfigPtr == NULL) {
+                rc = ERR_NULL_PARAMETER;
+                set_last_error("GET_CONFIG args are NULL");
                 LeaveCriticalSection(&g_state.lock);
-                return ERR_NULL_PARAMETER;
+                log_result("PassThruIoctl", rc, "GET_CONFIG args are NULL");
+                return rc;
             }
 
             for (i = 0; i < cfg->NumOfParams; ++i) {
                 if (cfg->ConfigPtr[i].Parameter == DATA_RATE) {
                     cfg->ConfigPtr[i].Value = g_state.can_baud;
                 } else {
+                    rc = ERR_NOT_SUPPORTED;
                     LeaveCriticalSection(&g_state.lock);
                     set_last_error("Unsupported config parameter");
-                    return ERR_NOT_SUPPORTED;
+                    log_result("PassThruIoctl", rc, "GET_CONFIG unsupported parameter");
+                    return rc;
                 }
             }
+            rc = STATUS_NOERROR;
             set_last_error("No error");
             LeaveCriticalSection(&g_state.lock);
-            return STATUS_NOERROR;
+            log_result("PassThruIoctl", rc, "GET_CONFIG done");
+            return rc;
         }
 
         case SET_CONFIG:
@@ -1055,37 +1382,57 @@ J2534_API PassThruIoctl(
             unsigned long i;
             SCONFIG_LIST *cfg = (SCONFIG_LIST *)pInput;
             if (cfg == NULL || cfg->ConfigPtr == NULL) {
+                rc = ERR_NULL_PARAMETER;
+                set_last_error("SET_CONFIG args are NULL");
                 LeaveCriticalSection(&g_state.lock);
-                return ERR_NULL_PARAMETER;
+                log_result("PassThruIoctl", rc, "SET_CONFIG args are NULL");
+                return rc;
             }
 
             for (i = 0; i < cfg->NumOfParams; ++i) {
                 if (cfg->ConfigPtr[i].Parameter == DATA_RATE) {
                     g_state.can_baud = cfg->ConfigPtr[i].Value;
                 } else {
+                    rc = ERR_NOT_SUPPORTED;
                     LeaveCriticalSection(&g_state.lock);
                     set_last_error("Unsupported config parameter");
-                    return ERR_NOT_SUPPORTED;
+                    log_result("PassThruIoctl", rc, "SET_CONFIG unsupported parameter");
+                    return rc;
                 }
             }
+            rc = STATUS_NOERROR;
             set_last_error("No error");
             LeaveCriticalSection(&g_state.lock);
-            return STATUS_NOERROR;
+            log_result("PassThruIoctl", rc, "SET_CONFIG done");
+            return rc;
         }
 
         default:
+            rc = ERR_INVALID_IOCTL_ID;
             LeaveCriticalSection(&g_state.lock);
             set_last_error("Unsupported Ioctl ID");
-            return ERR_INVALID_IOCTL_ID;
+            log_result("PassThruIoctl", rc, "unsupported ioctl id");
+            return rc;
     }
 }
 
 BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpReserved)
 {
     (void)lpReserved;
+    char module_dir[MAX_PATH];
+    char ini_path[MAX_PATH];
 
     switch (fdwReason) {
         case DLL_PROCESS_ATTACH:
+            module_dir[0] = '\0';
+            ini_path[0] = '\0';
+            if (get_module_directory(module_dir, sizeof(module_dir))) {
+                snprintf(ini_path, sizeof(ini_path), "%s\\j2534_slcan.ini", module_dir);
+            } else {
+                snprintf(ini_path, sizeof(ini_path), "j2534_slcan.ini");
+            }
+            ini_path[sizeof(ini_path) - 1] = '\0';
+
             g_state.module = hinstDLL;
             g_state.serial = INVALID_HANDLE_VALUE;
             g_state.device_open = 0;
@@ -1094,6 +1441,9 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpReserved)
             g_state.can_baud = 500000UL;
             g_state.serial_baud = 115200UL;
             g_state.next_filter_id = 1UL;
+            g_state.log_level = LOG_LEVEL_OFF;
+            g_state.log_file[0] = '\0';
+            load_log_settings(module_dir, ini_path);
             snprintf(g_state.com_path, sizeof(g_state.com_path), "\\\\.\\COM3");
             g_state.com_path[sizeof(g_state.com_path) - 1] = '\0';
             snprintf(g_state.last_error, sizeof(g_state.last_error), "No error");
