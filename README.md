@@ -79,6 +79,14 @@ Notes:
 - Classic CAN payload up to 8 bytes is supported.
 - Protocol IDs supported: `CAN` and `ISO15765` (both forwarded as raw CAN over SLCAN).
 
+## J2534 specification reference
+
+J2534 API definitions reference:
+[Comer352L/FreeSSM J2534.h](https://github.com/Comer352L/FreeSSM/blob/master/src/J2534.h)
+
+SLCAN protocol reference:
+[WeActStudio USB2CANFDV1](https://github.com/WeActStudio/WeActStudio.USB2CANFDV1)
+
 ## Python test
 
 `test_j2534.py` now uses the pip-provided `j2534` wrapper API.
