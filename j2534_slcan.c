@@ -58,6 +58,10 @@ typedef struct {
 
 /* Message flags (subset) */
 #define CAN_29BIT_ID 0x00000100UL
+#define ISO15765_FRAME_PAD 0x00000040UL
+
+/* Some quiet vehicle buses reject the first frame used to wake the network. */
+#define SLCAN_REJECT_RETRY_DELAY_MS 50UL
 
 /* Filter types */
 #define PASS_FILTER 0x00000001UL
@@ -73,6 +77,35 @@ typedef struct {
 
 /* Config params (subset) */
 #define DATA_RATE 0x01UL
+#define ISO15765_BS 0x1EUL
+#define ISO15765_STMIN 0x1FUL
+
+#define MAX_FILTERS 128U
+#define FILTER_DATA_MAX 16U
+#define SLCAN_LINE_MAX 96U
+#define SLCAN_RX_QUEUE_CAPACITY 64U
+#define MAX_PERIODIC_MSGS 16U
+
+typedef struct {
+    int active;
+    unsigned long id;
+    unsigned long type;
+    unsigned long mask_size;
+    unsigned long pattern_size;
+    unsigned long flow_size;
+    unsigned long flow_tx_flags;
+    unsigned char mask[FILTER_DATA_MAX];
+    unsigned char pattern[FILTER_DATA_MAX];
+    unsigned char flow[FILTER_DATA_MAX];
+} msg_filter_t;
+
+typedef struct {
+    int active;
+    unsigned long id;
+    unsigned long interval_ms;
+    uint64_t next_due_ms;
+    PASSTHRU_MSG msg;
+} periodic_msg_t;
 
 typedef struct {
     CRITICAL_SECTION lock;
@@ -84,6 +117,17 @@ typedef struct {
     unsigned long protocol_id;
     unsigned long can_baud;
     unsigned long next_filter_id;
+    msg_filter_t filters[MAX_FILTERS];
+    unsigned long iso15765_bs;
+    unsigned long iso15765_stmin;
+    char rx_lines[SLCAN_RX_QUEUE_CAPACITY][SLCAN_LINE_MAX];
+    unsigned int rx_line_head;
+    unsigned int rx_line_count;
+    HANDLE periodic_thread;
+    HANDLE periodic_wake_event;
+    int periodic_shutdown;
+    unsigned long next_periodic_id;
+    periodic_msg_t periodic_msgs[MAX_PERIODIC_MSGS];
     DWORD serial_baud;
     char com_path[64];
     char last_error[80];
@@ -92,6 +136,8 @@ typedef struct {
 } proxy_state_t;
 
 static proxy_state_t g_state = {0};
+
+static void stop_periodic_worker(void);
 
 static void set_last_errorf(const char *fmt, ...)
 {
@@ -607,9 +653,49 @@ static long serial_read_line(char *line, size_t cap, DWORD timeout_ms)
     }
 }
 
+static void clear_rx_line_queue(void)
+{
+    g_state.rx_line_head = 0U;
+    g_state.rx_line_count = 0U;
+}
+
+static int queue_rx_line(const char *line)
+{
+    unsigned int tail;
+
+    if (line == NULL || line[0] == '\0') {
+        return 0;
+    }
+    if (g_state.rx_line_count >= SLCAN_RX_QUEUE_CAPACITY) {
+        log_message(LOG_LEVEL_WARN, "SLCAN", "dropping received frame because the interleaved RX queue is full");
+        return 0;
+    }
+
+    tail = (g_state.rx_line_head + g_state.rx_line_count) % SLCAN_RX_QUEUE_CAPACITY;
+    snprintf(g_state.rx_lines[tail], SLCAN_LINE_MAX, "%s", line);
+    g_state.rx_lines[tail][SLCAN_LINE_MAX - 1U] = '\0';
+    g_state.rx_line_count++;
+    return 1;
+}
+
+static int pop_rx_line(char *line, size_t cap)
+{
+    if (line == NULL || cap < 2U || g_state.rx_line_count == 0U) {
+        return 0;
+    }
+
+    snprintf(line, cap, "%s", g_state.rx_lines[g_state.rx_line_head]);
+    line[cap - 1U] = '\0';
+    g_state.rx_line_head = (g_state.rx_line_head + 1U) % SLCAN_RX_QUEUE_CAPACITY;
+    g_state.rx_line_count--;
+    return 1;
+}
+
 static long slcan_send_command(const char *cmd, DWORD timeout_ms)
 {
     char wire[64];
+    char line[SLCAN_LINE_MAX];
+    size_t line_pos = 0U;
     uint64_t start;
     long st;
 
@@ -633,14 +719,49 @@ static long slcan_send_command(const char *cmd, DWORD timeout_ms)
             return st;
         }
 
-        if (c == '\r') {
-            return STATUS_NOERROR;
-        }
         if (c == '\a') {
             set_last_errorf("Adapter rejected command: %s", cmd);
             return ERR_FAILED;
         }
+        if (c == '\n') {
+            continue;
+        }
+        if (c == '\r') {
+            if (line_pos == 0U) {
+                return STATUS_NOERROR;
+            }
+
+            line[line_pos] = '\0';
+            if (line[0] == 't' || line[0] == 'T' || line[0] == 'r' || line[0] == 'R') {
+                (void)queue_rx_line(line);
+                log_message(LOG_LEVEL_DEBUG, "SLCAN", "queued CAN frame interleaved with command acknowledgement: %s", line);
+            } else {
+                log_message(LOG_LEVEL_DEBUG, "SLCAN", "ignored non-acknowledgement adapter line: %s", line);
+            }
+            line_pos = 0U;
+            continue;
+        }
+
+        if (line_pos + 1U < sizeof(line)) {
+            line[line_pos++] = c;
+        } else {
+            line_pos = 0U;
+            log_message(LOG_LEVEL_WARN, "SLCAN", "discarded overlong adapter line while awaiting acknowledgement");
+        }
     }
+}
+
+static int slcan_command_was_rejected(const char *cmd)
+{
+    char expected[sizeof(g_state.last_error)];
+
+    if (cmd == NULL) {
+        return 0;
+    }
+
+    snprintf(expected, sizeof(expected), "Adapter rejected command: %s", cmd);
+    expected[sizeof(expected) - 1] = '\0';
+    return strcmp(g_state.last_error, expected) == 0;
 }
 
 static int slcan_baud_cmd(unsigned long baud, char out[3])
@@ -863,7 +984,13 @@ static long read_one_can_frame(PASSTHRU_MSG *msg, DWORD timeout_ms, unsigned lon
     uint64_t start = now_ms();
 
     for (;;) {
-        long st = serial_read_line(line, sizeof(line), timeout_ms == 0UL ? 0UL : remaining_timeout(start, timeout_ms));
+        long st;
+
+        if (pop_rx_line(line, sizeof(line))) {
+            st = STATUS_NOERROR;
+        } else {
+            st = serial_read_line(line, sizeof(line), timeout_ms == 0UL ? 0UL : remaining_timeout(start, timeout_ms));
+        }
         if (st != STATUS_NOERROR) {
             return st;
         }
@@ -875,6 +1002,470 @@ static long read_one_can_frame(PASSTHRU_MSG *msg, DWORD timeout_ms, unsigned lon
         if (timeout_ms == 0UL) {
             return ERR_TIMEOUT;
         }
+    }
+}
+
+static unsigned long msg_can_id(const PASSTHRU_MSG *msg)
+{
+    if (msg == NULL || msg->DataSize < 4UL) {
+        return 0UL;
+    }
+    return ((unsigned long)msg->Data[0] << 24) |
+           ((unsigned long)msg->Data[1] << 16) |
+           ((unsigned long)msg->Data[2] << 8) |
+           (unsigned long)msg->Data[3];
+}
+
+static int filter_matches(const msg_filter_t *filter, const PASSTHRU_MSG *msg)
+{
+    unsigned long i;
+    unsigned long size;
+
+    if (filter == NULL || !filter->active || msg == NULL) {
+        return 0;
+    }
+
+    size = filter->mask_size;
+    if (filter->pattern_size < size) {
+        size = filter->pattern_size;
+    }
+    if (msg->DataSize < size) {
+        return 0;
+    }
+    for (i = 0UL; i < size; ++i) {
+        if ((msg->Data[i] & filter->mask[i]) != (filter->pattern[i] & filter->mask[i])) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static msg_filter_t *find_flow_filter_for_rx(const PASSTHRU_MSG *msg)
+{
+    unsigned int i;
+    for (i = 0U; i < MAX_FILTERS; ++i) {
+        if (g_state.filters[i].active &&
+            g_state.filters[i].type == FLOW_CONTROL_FILTER &&
+            filter_matches(&g_state.filters[i], msg)) {
+            return &g_state.filters[i];
+        }
+    }
+    return NULL;
+}
+
+static msg_filter_t *find_flow_filter_for_tx(const PASSTHRU_MSG *msg)
+{
+    unsigned int i;
+    if (msg == NULL || msg->DataSize < 4UL) {
+        return NULL;
+    }
+    for (i = 0U; i < MAX_FILTERS; ++i) {
+        msg_filter_t *filter = &g_state.filters[i];
+        if (filter->active && filter->type == FLOW_CONTROL_FILTER &&
+            filter->flow_size >= 4UL && memcmp(filter->flow, msg->Data, 4U) == 0) {
+            return filter;
+        }
+    }
+    return NULL;
+}
+
+static int filters_allow_rx(const PASSTHRU_MSG *msg)
+{
+    unsigned int i;
+    int has_accept_filter = 0;
+    int accepted = 0;
+
+    for (i = 0U; i < MAX_FILTERS; ++i) {
+        msg_filter_t *filter = &g_state.filters[i];
+        if (!filter->active) {
+            continue;
+        }
+        if (filter->type == BLOCK_FILTER && filter_matches(filter, msg)) {
+            return 0;
+        }
+        if (filter->type == PASS_FILTER || filter->type == FLOW_CONTROL_FILTER) {
+            has_accept_filter = 1;
+            if (filter_matches(filter, msg)) {
+                accepted = 1;
+            }
+        }
+    }
+    return has_accept_filter ? accepted : 1;
+}
+
+static long send_slcan_frame_with_retry(const char *frame, uint64_t start, unsigned long timeout_ms, unsigned long index)
+{
+    DWORD left = timeout_ms == 0UL ? 0UL : remaining_timeout(start, timeout_ms);
+    long st = slcan_send_command(frame, left);
+
+    if (st != STATUS_NOERROR && timeout_ms != 0UL && slcan_command_was_rejected(frame)) {
+        DWORD retry_left = remaining_timeout(start, timeout_ms);
+        if (retry_left > SLCAN_REJECT_RETRY_DELAY_MS) {
+            log_message(LOG_LEVEL_WARN, "PassThruWriteMsgs",
+                        "adapter rejected frame[%lu]; retrying once after %lu ms",
+                        index, SLCAN_REJECT_RETRY_DELAY_MS);
+            Sleep(SLCAN_REJECT_RETRY_DELAY_MS);
+            retry_left = remaining_timeout(start, timeout_ms);
+            if (retry_left > 0UL) {
+                st = slcan_send_command(frame, retry_left);
+                if (st == STATUS_NOERROR) {
+                    log_message(LOG_LEVEL_INFO, "PassThruWriteMsgs", "frame[%lu] succeeded on retry", index);
+                }
+            }
+        }
+    }
+    return st;
+}
+
+static long send_raw_can_payload(
+    const unsigned char id_bytes[4],
+    unsigned long tx_flags,
+    const unsigned char *payload,
+    unsigned long payload_size,
+    uint64_t start,
+    unsigned long timeout_ms,
+    unsigned long index)
+{
+    PASSTHRU_MSG raw;
+    char frame[40];
+    long st;
+
+    if (id_bytes == NULL || payload == NULL || payload_size > 8UL) {
+        return ERR_INVALID_MSG;
+    }
+    ZeroMemory(&raw, sizeof(raw));
+    raw.ProtocolID = J2534_CAN;
+    raw.TxFlags = tx_flags & CAN_29BIT_ID;
+    raw.DataSize = 4UL + payload_size;
+    memcpy(raw.Data, id_bytes, 4U);
+    memcpy(raw.Data + 4U, payload, (size_t)payload_size);
+
+    st = encode_slcan_tx(&raw, frame, sizeof(frame));
+    if (st != STATUS_NOERROR) {
+        return st;
+    }
+    log_message(LOG_LEVEL_DEBUG, "ISO15765", "wire frame[%lu]=%s", index, frame);
+    return send_slcan_frame_with_retry(frame, start, timeout_ms, index);
+}
+
+static long send_iso15765_flow_control(const msg_filter_t *filter, uint64_t start, unsigned long timeout_ms)
+{
+    unsigned char payload[8] = {0x30U, 0U, 0U, 0U, 0U, 0U, 0U, 0U};
+    unsigned long payload_size = 3UL;
+
+    if (filter == NULL || filter->flow_size < 4UL) {
+        set_last_error("No ISO15765 flow-control filter for multi-frame response");
+        return ERR_FAILED;
+    }
+    payload[1] = (unsigned char)(g_state.iso15765_bs & 0xFFUL);
+    payload[2] = (unsigned char)(g_state.iso15765_stmin & 0xFFUL);
+    if ((filter->flow_tx_flags & ISO15765_FRAME_PAD) != 0UL) {
+        payload_size = 8UL;
+    }
+    log_message(LOG_LEVEL_DEBUG, "ISO15765", "sending flow control BS=%u STmin=%u",
+                (unsigned int)payload[1], (unsigned int)payload[2]);
+    return send_raw_can_payload(filter->flow, filter->flow_tx_flags, payload, payload_size, start, timeout_ms, 0UL);
+}
+
+static long read_one_iso15765_message(PASSTHRU_MSG *msg, DWORD timeout_ms)
+{
+    uint64_t start = now_ms();
+
+    for (;;) {
+        PASSTHRU_MSG raw;
+        unsigned long dlc;
+        unsigned char frame_type;
+        long st = read_one_can_frame(&raw, timeout_ms == 0UL ? 0UL : remaining_timeout(start, timeout_ms), J2534_CAN);
+
+        if (st != STATUS_NOERROR) {
+            return st;
+        }
+        if (raw.DataSize <= 4UL || !filters_allow_rx(&raw)) {
+            if (timeout_ms == 0UL) {
+                return ERR_TIMEOUT;
+            }
+            continue;
+        }
+
+        dlc = raw.DataSize - 4UL;
+        frame_type = (unsigned char)(raw.Data[4] >> 4);
+        if (frame_type == 0U) {
+            unsigned long payload_size = (unsigned long)(raw.Data[4] & 0x0FU);
+            if (payload_size > dlc - 1UL || payload_size + 4UL > sizeof(msg->Data)) {
+                continue;
+            }
+            ZeroMemory(msg, sizeof(*msg));
+            msg->ProtocolID = J2534_ISO15765;
+            msg->RxStatus = raw.RxStatus;
+            msg->Timestamp = raw.Timestamp;
+            msg->DataSize = 4UL + payload_size;
+            memcpy(msg->Data, raw.Data, 4U);
+            memcpy(msg->Data + 4U, raw.Data + 5U, (size_t)payload_size);
+            return STATUS_NOERROR;
+        }
+
+        if (frame_type == 1U && dlc >= 2UL) {
+            unsigned long total_size = ((unsigned long)(raw.Data[4] & 0x0FU) << 8) | (unsigned long)raw.Data[5];
+            unsigned long copied;
+            unsigned int expected_sequence = 1U;
+            unsigned long frames_in_block = 0UL;
+            msg_filter_t *flow_filter;
+
+            if (total_size == 0UL || total_size + 4UL > sizeof(msg->Data)) {
+                set_last_error("ISO15765 response is too large");
+                return ERR_INVALID_MSG;
+            }
+            ZeroMemory(msg, sizeof(*msg));
+            msg->ProtocolID = J2534_ISO15765;
+            msg->RxStatus = raw.RxStatus;
+            msg->Timestamp = raw.Timestamp;
+            msg->DataSize = 4UL + total_size;
+            memcpy(msg->Data, raw.Data, 4U);
+            copied = dlc - 2UL;
+            if (copied > total_size) {
+                copied = total_size;
+            }
+            memcpy(msg->Data + 4U, raw.Data + 6U, (size_t)copied);
+
+            flow_filter = find_flow_filter_for_rx(&raw);
+            st = send_iso15765_flow_control(flow_filter, start, timeout_ms);
+            if (st != STATUS_NOERROR) {
+                return st;
+            }
+
+            while (copied < total_size) {
+                PASSTHRU_MSG cf;
+                unsigned long cf_dlc;
+                unsigned long chunk;
+                st = read_one_can_frame(&cf, timeout_ms == 0UL ? 0UL : remaining_timeout(start, timeout_ms), J2534_CAN);
+                if (st != STATUS_NOERROR) {
+                    return st;
+                }
+                cf_dlc = cf.DataSize >= 4UL ? cf.DataSize - 4UL : 0UL;
+                if (cf_dlc < 2UL || msg_can_id(&cf) != msg_can_id(&raw) ||
+                    (cf.Data[4] >> 4) != 2U || (cf.Data[4] & 0x0FU) != expected_sequence) {
+                    continue;
+                }
+                chunk = cf_dlc - 1UL;
+                if (chunk > total_size - copied) {
+                    chunk = total_size - copied;
+                }
+                memcpy(msg->Data + 4UL + copied, cf.Data + 5U, (size_t)chunk);
+                copied += chunk;
+                expected_sequence = (expected_sequence + 1U) & 0x0FU;
+                frames_in_block++;
+
+                if (g_state.iso15765_bs != 0UL && frames_in_block >= g_state.iso15765_bs && copied < total_size) {
+                    st = send_iso15765_flow_control(flow_filter, start, timeout_ms);
+                    if (st != STATUS_NOERROR) {
+                        return st;
+                    }
+                    frames_in_block = 0UL;
+                }
+            }
+            return STATUS_NOERROR;
+        }
+
+        if (timeout_ms == 0UL) {
+            return ERR_TIMEOUT;
+        }
+    }
+}
+
+static long wait_for_iso15765_flow_control(
+    const msg_filter_t *filter,
+    unsigned char *block_size,
+    unsigned char *stmin,
+    uint64_t start,
+    unsigned long timeout_ms)
+{
+    for (;;) {
+        PASSTHRU_MSG raw;
+        long st = read_one_can_frame(&raw, timeout_ms == 0UL ? 0UL : remaining_timeout(start, timeout_ms), J2534_CAN);
+        if (st != STATUS_NOERROR) {
+            return st;
+        }
+        if (raw.DataSize < 7UL || (raw.Data[4] >> 4) != 3U) {
+            continue;
+        }
+        if (filter != NULL && !filter_matches(filter, &raw)) {
+            continue;
+        }
+        if ((raw.Data[4] & 0x0FU) == 1U) {
+            continue;
+        }
+        if ((raw.Data[4] & 0x0FU) != 0U) {
+            set_last_error("ISO15765 peer rejected multi-frame request");
+            return ERR_FAILED;
+        }
+        *block_size = raw.Data[5];
+        *stmin = raw.Data[6];
+        return STATUS_NOERROR;
+    }
+}
+
+static void sleep_iso15765_stmin(unsigned char stmin)
+{
+    if (stmin <= 0x7FU && stmin > 0U) {
+        Sleep((DWORD)stmin);
+    } else if (stmin >= 0xF1U && stmin <= 0xF9U) {
+        Sleep(1UL);
+    }
+}
+
+static long send_one_iso15765_message(const PASSTHRU_MSG *msg, uint64_t start, unsigned long timeout_ms, unsigned long index)
+{
+    unsigned long payload_size;
+    unsigned char frame[8] = {0U};
+    unsigned long frame_size;
+    long st;
+
+    if (msg == NULL || msg->DataSize < 4UL) {
+        return ERR_INVALID_MSG;
+    }
+    payload_size = msg->DataSize - 4UL;
+    if (payload_size == 0UL || payload_size > 4095UL) {
+        set_last_error("ISO15765 payload size must be 1..4095 bytes");
+        return ERR_INVALID_MSG;
+    }
+
+    if (payload_size <= 7UL) {
+        frame[0] = (unsigned char)payload_size;
+        memcpy(frame + 1U, msg->Data + 4U, (size_t)payload_size);
+        frame_size = payload_size + 1UL;
+        if ((msg->TxFlags & ISO15765_FRAME_PAD) != 0UL) {
+            frame_size = 8UL;
+        }
+        return send_raw_can_payload(msg->Data, msg->TxFlags, frame, frame_size, start, timeout_ms, index);
+    }
+
+    frame[0] = (unsigned char)(0x10U | ((payload_size >> 8) & 0x0FU));
+    frame[1] = (unsigned char)(payload_size & 0xFFUL);
+    memcpy(frame + 2U, msg->Data + 4U, 6U);
+    st = send_raw_can_payload(msg->Data, msg->TxFlags, frame, 8UL, start, timeout_ms, index);
+    if (st == STATUS_NOERROR) {
+        msg_filter_t *filter = find_flow_filter_for_tx(msg);
+        unsigned char block_size = 0U;
+        unsigned char stmin = 0U;
+        unsigned long offset = 6UL;
+        unsigned int sequence = 1U;
+        unsigned int sent_in_block = 0U;
+
+        st = wait_for_iso15765_flow_control(filter, &block_size, &stmin, start, timeout_ms);
+        while (st == STATUS_NOERROR && offset < payload_size) {
+            unsigned long chunk = payload_size - offset;
+            if (chunk > 7UL) {
+                chunk = 7UL;
+            }
+            ZeroMemory(frame, sizeof(frame));
+            frame[0] = (unsigned char)(0x20U | (sequence & 0x0FU));
+            memcpy(frame + 1U, msg->Data + 4UL + offset, (size_t)chunk);
+            frame_size = chunk + 1UL;
+            if ((msg->TxFlags & ISO15765_FRAME_PAD) != 0UL) {
+                frame_size = 8UL;
+            }
+            sleep_iso15765_stmin(stmin);
+            st = send_raw_can_payload(msg->Data, msg->TxFlags, frame, frame_size, start, timeout_ms, index);
+            if (st != STATUS_NOERROR) {
+                break;
+            }
+            offset += chunk;
+            sequence = (sequence + 1U) & 0x0FU;
+            sent_in_block++;
+            if (block_size != 0U && sent_in_block >= block_size && offset < payload_size) {
+                st = wait_for_iso15765_flow_control(filter, &block_size, &stmin, start, timeout_ms);
+                sent_in_block = 0U;
+            }
+        }
+    }
+    return st;
+}
+
+static DWORD WINAPI periodic_worker_proc(LPVOID parameter)
+{
+    (void)parameter;
+    for (;;) {
+        DWORD wait_ms = INFINITE;
+        DWORD wait_result;
+        uint64_t current;
+        unsigned int i;
+
+        EnterCriticalSection(&g_state.lock);
+        if (g_state.periodic_shutdown) {
+            LeaveCriticalSection(&g_state.lock);
+            break;
+        }
+        current = now_ms();
+        for (i = 0U; i < MAX_PERIODIC_MSGS; ++i) {
+            periodic_msg_t *entry = &g_state.periodic_msgs[i];
+            if (entry->active) {
+                uint64_t until_due = entry->next_due_ms > current ? entry->next_due_ms - current : 0U;
+                if (until_due < (uint64_t)wait_ms) {
+                    wait_ms = (DWORD)until_due;
+                }
+            }
+        }
+        LeaveCriticalSection(&g_state.lock);
+
+        wait_result = WaitForSingleObject(g_state.periodic_wake_event, wait_ms);
+        if (wait_result == WAIT_OBJECT_0) {
+            continue;
+        }
+
+        EnterCriticalSection(&g_state.lock);
+        if (g_state.periodic_shutdown || !g_state.device_open || g_state.channel_id == 0UL) {
+            LeaveCriticalSection(&g_state.lock);
+            break;
+        }
+        current = now_ms();
+        for (i = 0U; i < MAX_PERIODIC_MSGS; ++i) {
+            periodic_msg_t *entry = &g_state.periodic_msgs[i];
+            if (!entry->active || entry->next_due_ms > current) {
+                continue;
+            }
+            if (g_state.protocol_id == J2534_ISO15765) {
+                (void)send_one_iso15765_message(&entry->msg, now_ms(), 1000UL, entry->id);
+            } else {
+                char frame[40];
+                if (encode_slcan_tx(&entry->msg, frame, sizeof(frame)) == STATUS_NOERROR) {
+                    (void)send_slcan_frame_with_retry(frame, now_ms(), 1000UL, entry->id);
+                }
+            }
+            entry->next_due_ms = now_ms() + (uint64_t)entry->interval_ms;
+        }
+        LeaveCriticalSection(&g_state.lock);
+    }
+    return 0UL;
+}
+
+static void stop_periodic_worker(void)
+{
+    HANDLE thread = NULL;
+    HANDLE wake_event = NULL;
+
+    if (!g_state.lock_ready) {
+        return;
+    }
+    EnterCriticalSection(&g_state.lock);
+    if (g_state.periodic_thread != NULL) {
+        g_state.periodic_shutdown = 1;
+        ZeroMemory(g_state.periodic_msgs, sizeof(g_state.periodic_msgs));
+        thread = g_state.periodic_thread;
+        wake_event = g_state.periodic_wake_event;
+        if (wake_event != NULL) {
+            SetEvent(wake_event);
+        }
+        g_state.periodic_thread = NULL;
+        g_state.periodic_wake_event = NULL;
+    }
+    LeaveCriticalSection(&g_state.lock);
+
+    if (thread != NULL) {
+        (void)WaitForSingleObject(thread, 2000UL);
+        CloseHandle(thread);
+    }
+    if (wake_event != NULL) {
+        CloseHandle(wake_event);
     }
 }
 
@@ -926,6 +1517,13 @@ J2534_API PassThruOpen(void *pName, unsigned long *pDeviceID)
     g_state.channel_id = 0;
     g_state.protocol_id = 0;
     g_state.next_filter_id = 1;
+    ZeroMemory(g_state.filters, sizeof(g_state.filters));
+    g_state.iso15765_bs = 0UL;
+    g_state.iso15765_stmin = 0UL;
+    clear_rx_line_queue();
+    ZeroMemory(g_state.periodic_msgs, sizeof(g_state.periodic_msgs));
+    g_state.periodic_shutdown = 0;
+    g_state.next_periodic_id = 1UL;
     *pDeviceID = 1UL;
 
     set_last_error("No error");
@@ -940,6 +1538,10 @@ J2534_API PassThruClose(unsigned long DeviceID)
     long rc;
 
     log_message(LOG_LEVEL_INFO, "PassThruClose", "called (DeviceID=%lu)", DeviceID);
+
+    if (DeviceID == 1UL) {
+        stop_periodic_worker();
+    }
 
     EnterCriticalSection(&g_state.lock);
 
@@ -1038,6 +1640,9 @@ J2534_API PassThruConnect(
     g_state.channel_id = 1UL;
     g_state.protocol_id = ProtocolID;
     g_state.can_baud = use_baud;
+    ZeroMemory(g_state.filters, sizeof(g_state.filters));
+    g_state.next_filter_id = 1UL;
+    clear_rx_line_queue();
     *pChannelID = 1UL;
     if (g_state.log_level >= LOG_LEVEL_DEBUG) {
         log_message(LOG_LEVEL_DEBUG, "PassThruConnect", "pChannelID set to %lu", *pChannelID);
@@ -1055,6 +1660,10 @@ J2534_API PassThruDisconnect(unsigned long ChannelID)
 
     log_message(LOG_LEVEL_INFO, "PassThruDisconnect", "called (ChannelID=%lu)", ChannelID);
 
+    if (ChannelID == 1UL) {
+        stop_periodic_worker();
+    }
+
     EnterCriticalSection(&g_state.lock);
 
     if (!is_channel_valid(ChannelID)) {
@@ -1068,6 +1677,8 @@ J2534_API PassThruDisconnect(unsigned long ChannelID)
     (void)slcan_send_command("C", 500);
     g_state.channel_id = 0UL;
     g_state.protocol_id = 0UL;
+    ZeroMemory(g_state.filters, sizeof(g_state.filters));
+    clear_rx_line_queue();
 
     rc = STATUS_NOERROR;
     set_last_error("No error");
@@ -1121,7 +1732,11 @@ J2534_API PassThruReadMsgs(
     start = now_ms();
     while (got < want) {
         DWORD left = Timeout == 0UL ? 0UL : remaining_timeout(start, Timeout);
-        st = read_one_can_frame(&pMsg[got], left, g_state.protocol_id == 0UL ? J2534_CAN : g_state.protocol_id);
+        if (g_state.protocol_id == J2534_ISO15765) {
+            st = read_one_iso15765_message(&pMsg[got], left);
+        } else {
+            st = read_one_can_frame(&pMsg[got], left, J2534_CAN);
+        }
         if (st == ERR_TIMEOUT) {
             if (got > 0UL) {
                 *pNumMsgs = got;
@@ -1206,22 +1821,18 @@ J2534_API PassThruWriteMsgs(
 
     start = now_ms();
     while (sent < want) {
-        char frame[40];
-        DWORD left = Timeout == 0UL ? 0UL : remaining_timeout(start, Timeout);
-
-        st = encode_slcan_tx(&pMsg[sent], frame, sizeof(frame));
-        if (st != STATUS_NOERROR) {
-            *pNumMsgs = sent;
-            rc = st;
-            log_message(LOG_LEVEL_DEBUG, "PassThruWriteMsgs", "encoded %lu frames before failure", sent);
-            log_result("PassThruWriteMsgs", rc, "frame encode failed");
-            LeaveCriticalSection(&g_state.lock);
-            return rc;
-        }
         log_passthru_msg("PassThruWriteMsgs", "tx", sent, &pMsg[sent]);
-        log_message(LOG_LEVEL_DEBUG, "PassThruWriteMsgs", "frame[%lu]=%s", sent, frame);
 
-        st = slcan_send_command(frame, left);
+        if (g_state.protocol_id == J2534_ISO15765) {
+            st = send_one_iso15765_message(&pMsg[sent], start, Timeout, sent);
+        } else {
+            char frame[40];
+            st = encode_slcan_tx(&pMsg[sent], frame, sizeof(frame));
+            if (st == STATUS_NOERROR) {
+                log_message(LOG_LEVEL_DEBUG, "PassThruWriteMsgs", "frame[%lu]=%s", sent, frame);
+                st = send_slcan_frame_with_retry(frame, start, Timeout, sent);
+            }
+        }
         if (st != STATUS_NOERROR) {
             *pNumMsgs = sent;
             rc = st;
@@ -1252,7 +1863,9 @@ J2534_API PassThruStartPeriodicMsg(
     unsigned long *pMsgID,
     unsigned long TimeInterval)
 {
-    long rc = ERR_NOT_SUPPORTED;
+    long rc;
+    unsigned int slot;
+    periodic_msg_t *entry = NULL;
 
     log_message(LOG_LEVEL_INFO, "PassThruStartPeriodicMsg", "called (ChannelID=%lu, pMsg=%p, pMsgID=%p, TimeInterval=%lu)",
                 ChannelID, (void*)pMsg, (void*)pMsgID, TimeInterval);
@@ -1260,26 +1873,108 @@ J2534_API PassThruStartPeriodicMsg(
         log_message(LOG_LEVEL_DEBUG, "PassThruStartPeriodicMsg", "TimeInterval=%lu", TimeInterval);
     }
 
-    (void)ChannelID;
-    (void)pMsg;
-    (void)pMsgID;
-    (void)TimeInterval;
     log_passthru_msg("PassThruStartPeriodicMsg", "periodic", 0UL, pMsg);
-    set_last_error("Periodic messages are not supported");
-    log_result("PassThruStartPeriodicMsg", rc, "unsupported");
+    if (pMsg == NULL || pMsgID == NULL) {
+        set_last_error("pMsg or pMsgID is NULL");
+        log_result("PassThruStartPeriodicMsg", ERR_NULL_PARAMETER, "invalid arguments");
+        return ERR_NULL_PARAMETER;
+    }
+    if (TimeInterval == 0UL) {
+        set_last_error("Periodic message interval must be nonzero");
+        log_result("PassThruStartPeriodicMsg", ERR_INVALID_MSG, "invalid interval");
+        return ERR_INVALID_MSG;
+    }
+
+    EnterCriticalSection(&g_state.lock);
+    if (!is_channel_valid(ChannelID)) {
+        LeaveCriticalSection(&g_state.lock);
+        set_last_error("Invalid channel ID");
+        log_result("PassThruStartPeriodicMsg", ERR_INVALID_CHANNEL_ID, "invalid channel id");
+        return ERR_INVALID_CHANNEL_ID;
+    }
+    for (slot = 0U; slot < MAX_PERIODIC_MSGS; ++slot) {
+        if (!g_state.periodic_msgs[slot].active) {
+            entry = &g_state.periodic_msgs[slot];
+            break;
+        }
+    }
+    if (entry == NULL) {
+        LeaveCriticalSection(&g_state.lock);
+        set_last_error("Periodic message limit reached");
+        log_result("PassThruStartPeriodicMsg", ERR_EXCEEDED_LIMIT, "periodic limit reached");
+        return ERR_EXCEEDED_LIMIT;
+    }
+
+    if (g_state.periodic_thread == NULL) {
+        g_state.periodic_shutdown = 0;
+        g_state.periodic_wake_event = CreateEventA(NULL, FALSE, FALSE, NULL);
+        if (g_state.periodic_wake_event == NULL) {
+            LeaveCriticalSection(&g_state.lock);
+            set_last_error("Failed to create periodic-message event");
+            log_result("PassThruStartPeriodicMsg", ERR_FAILED, "CreateEvent failed");
+            return ERR_FAILED;
+        }
+        g_state.periodic_thread = CreateThread(NULL, 0U, periodic_worker_proc, NULL, 0U, NULL);
+        if (g_state.periodic_thread == NULL) {
+            CloseHandle(g_state.periodic_wake_event);
+            g_state.periodic_wake_event = NULL;
+            LeaveCriticalSection(&g_state.lock);
+            set_last_error("Failed to create periodic-message thread");
+            log_result("PassThruStartPeriodicMsg", ERR_FAILED, "CreateThread failed");
+            return ERR_FAILED;
+        }
+    }
+
+    ZeroMemory(entry, sizeof(*entry));
+    entry->active = 1;
+    entry->id = g_state.next_periodic_id++;
+    entry->interval_ms = TimeInterval;
+    entry->next_due_ms = now_ms() + (uint64_t)TimeInterval;
+    memcpy(&entry->msg, pMsg, sizeof(entry->msg));
+    *pMsgID = entry->id;
+    SetEvent(g_state.periodic_wake_event);
+    rc = STATUS_NOERROR;
+    set_last_error("No error");
+    LeaveCriticalSection(&g_state.lock);
+    log_result("PassThruStartPeriodicMsg", rc, "periodic message started");
     return rc;
 }
 
 J2534_API PassThruStopPeriodicMsg(unsigned long ChannelID, unsigned long MsgID)
 {
-    long rc = ERR_NOT_SUPPORTED;
+    long rc;
+    unsigned int i;
+    int found = 0;
 
     log_message(LOG_LEVEL_INFO, "PassThruStopPeriodicMsg", "called (ChannelID=%lu, MsgID=%lu)", ChannelID, MsgID);
 
-    (void)ChannelID;
-    (void)MsgID;
-    set_last_error("Periodic messages are not supported");
-    log_result("PassThruStopPeriodicMsg", rc, "unsupported");
+    EnterCriticalSection(&g_state.lock);
+    if (!is_channel_valid(ChannelID)) {
+        LeaveCriticalSection(&g_state.lock);
+        set_last_error("Invalid channel ID");
+        log_result("PassThruStopPeriodicMsg", ERR_INVALID_CHANNEL_ID, "invalid channel id");
+        return ERR_INVALID_CHANNEL_ID;
+    }
+    for (i = 0U; i < MAX_PERIODIC_MSGS; ++i) {
+        if (g_state.periodic_msgs[i].active && g_state.periodic_msgs[i].id == MsgID) {
+            ZeroMemory(&g_state.periodic_msgs[i], sizeof(g_state.periodic_msgs[i]));
+            found = 1;
+            break;
+        }
+    }
+    if (!found) {
+        LeaveCriticalSection(&g_state.lock);
+        set_last_error("Invalid periodic message ID");
+        log_result("PassThruStopPeriodicMsg", ERR_INVALID_MSG, "invalid message id");
+        return ERR_INVALID_MSG;
+    }
+    if (g_state.periodic_wake_event != NULL) {
+        SetEvent(g_state.periodic_wake_event);
+    }
+    rc = STATUS_NOERROR;
+    set_last_error("No error");
+    LeaveCriticalSection(&g_state.lock);
+    log_result("PassThruStopPeriodicMsg", rc, "periodic message stopped");
     return rc;
 }
 
@@ -1299,8 +1994,6 @@ J2534_API PassThruStartMsgFilter(
     log_passthru_msg("PassThruStartMsgFilter", "mask", 0UL, pMaskMsg);
     log_passthru_msg("PassThruStartMsgFilter", "pattern", 0UL, pPatternMsg);
     log_passthru_msg("PassThruStartMsgFilter", "flow", 0UL, pFlowControlMsg);
-
-    (void)pFlowControlMsg;
 
     if (pFilterID == NULL || pMaskMsg == NULL || pPatternMsg == NULL) {
         rc = ERR_NULL_PARAMETER;
@@ -1327,7 +2020,55 @@ J2534_API PassThruStartMsgFilter(
         return rc;
     }
 
-    *pFilterID = g_state.next_filter_id++;
+    if (FilterType == FLOW_CONTROL_FILTER && pFlowControlMsg == NULL) {
+        rc = ERR_NULL_PARAMETER;
+        LeaveCriticalSection(&g_state.lock);
+        set_last_error("FLOW_CONTROL_FILTER requires pFlowControlMsg");
+        log_result("PassThruStartMsgFilter", rc, "missing flow-control message");
+        return rc;
+    }
+    if (pMaskMsg->DataSize > FILTER_DATA_MAX || pPatternMsg->DataSize > FILTER_DATA_MAX ||
+        (pFlowControlMsg != NULL && pFlowControlMsg->DataSize > FILTER_DATA_MAX)) {
+        rc = ERR_INVALID_MSG;
+        LeaveCriticalSection(&g_state.lock);
+        set_last_error("Filter header is too large");
+        log_result("PassThruStartMsgFilter", rc, "filter header too large");
+        return rc;
+    }
+
+    {
+        unsigned int slot;
+        msg_filter_t *filter = NULL;
+        for (slot = 0U; slot < MAX_FILTERS; ++slot) {
+            if (!g_state.filters[slot].active) {
+                filter = &g_state.filters[slot];
+                break;
+            }
+        }
+        if (filter == NULL) {
+            rc = ERR_EXCEEDED_LIMIT;
+            LeaveCriticalSection(&g_state.lock);
+            set_last_error("Message filter limit reached");
+            log_result("PassThruStartMsgFilter", rc, "filter limit reached");
+            return rc;
+        }
+
+        ZeroMemory(filter, sizeof(*filter));
+        filter->active = 1;
+        filter->id = g_state.next_filter_id++;
+        filter->type = FilterType;
+        filter->mask_size = pMaskMsg->DataSize;
+        filter->pattern_size = pPatternMsg->DataSize;
+        memcpy(filter->mask, pMaskMsg->Data, (size_t)filter->mask_size);
+        memcpy(filter->pattern, pPatternMsg->Data, (size_t)filter->pattern_size);
+        if (pFlowControlMsg != NULL) {
+            filter->flow_size = pFlowControlMsg->DataSize;
+            filter->flow_tx_flags = pFlowControlMsg->TxFlags;
+            memcpy(filter->flow, pFlowControlMsg->Data, (size_t)filter->flow_size);
+        }
+        *pFilterID = filter->id;
+    }
+
     rc = STATUS_NOERROR;
     set_last_error("No error");
     LeaveCriticalSection(&g_state.lock);
@@ -1344,8 +2085,6 @@ J2534_API PassThruStopMsgFilter(unsigned long ChannelID, unsigned long FilterID)
 
     log_message(LOG_LEVEL_INFO, "PassThruStopMsgFilter", "called (ChannelID=%lu, FilterID=%lu)", ChannelID, FilterID);
 
-    (void)FilterID;
-
     EnterCriticalSection(&g_state.lock);
     if (!is_channel_valid(ChannelID)) {
         rc = ERR_INVALID_CHANNEL_ID;
@@ -1353,6 +2092,24 @@ J2534_API PassThruStopMsgFilter(unsigned long ChannelID, unsigned long FilterID)
         set_last_error("Invalid channel ID");
         log_result("PassThruStopMsgFilter", rc, "invalid channel id");
         return rc;
+    }
+    {
+        unsigned int i;
+        int found = 0;
+        for (i = 0U; i < MAX_FILTERS; ++i) {
+            if (g_state.filters[i].active && g_state.filters[i].id == FilterID) {
+                ZeroMemory(&g_state.filters[i], sizeof(g_state.filters[i]));
+                found = 1;
+                break;
+            }
+        }
+        if (!found) {
+            rc = ERR_INVALID_MSG;
+            set_last_error("Invalid filter ID");
+            LeaveCriticalSection(&g_state.lock);
+            log_result("PassThruStopMsgFilter", rc, "invalid filter id");
+            return rc;
+        }
     }
     rc = STATUS_NOERROR;
     set_last_error("No error");
@@ -1476,6 +2233,7 @@ J2534_API PassThruIoctl(
                 log_result("PassThruIoctl", rc, "CLEAR_RX_BUFFER failed");
                 return rc;
             }
+            clear_rx_line_queue();
             rc = STATUS_NOERROR;
             set_last_error("No error");
             LeaveCriticalSection(&g_state.lock);
@@ -1562,6 +2320,10 @@ J2534_API PassThruIoctl(
             for (i = 0; i < cfg->NumOfParams; ++i) {
                 if (cfg->ConfigPtr[i].Parameter == DATA_RATE) {
                     g_state.can_baud = cfg->ConfigPtr[i].Value;
+                } else if (cfg->ConfigPtr[i].Parameter == ISO15765_BS) {
+                    g_state.iso15765_bs = cfg->ConfigPtr[i].Value & 0xFFUL;
+                } else if (cfg->ConfigPtr[i].Parameter == ISO15765_STMIN) {
+                    g_state.iso15765_stmin = cfg->ConfigPtr[i].Value & 0xFFUL;
                 } else {
                     unsupported_seen = 1;
                 }
@@ -1612,6 +2374,15 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpReserved)
             g_state.can_baud = 500000UL;
             g_state.serial_baud = 115200UL;
             g_state.next_filter_id = 1UL;
+            ZeroMemory(g_state.filters, sizeof(g_state.filters));
+            g_state.iso15765_bs = 0UL;
+            g_state.iso15765_stmin = 0UL;
+            clear_rx_line_queue();
+            g_state.periodic_thread = NULL;
+            g_state.periodic_wake_event = NULL;
+            g_state.periodic_shutdown = 0;
+            g_state.next_periodic_id = 1UL;
+            ZeroMemory(g_state.periodic_msgs, sizeof(g_state.periodic_msgs));
             g_state.log_level = LOG_LEVEL_OFF;
             g_state.log_file[0] = '\0';
             load_log_settings(module_dir, ini_path);
